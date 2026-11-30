@@ -1,0 +1,172 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\StationData;
+use Illuminate\Database\QueryException;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\RateLimiter;
+use PDO;
+
+final class StationController
+{
+    public function __construct(private StationData $data)
+    {
+    }
+
+    private function admin(Request $request): object
+    {
+        $admin = DB::table('Admin_Account')->where('admin_id', $request->session()->get('station_admin'))
+            ->where('is_active', 1)->first();
+        abort_unless($admin, 401, 'Sign in as the station administrator.');
+        return $admin;
+    }
+
+    private function profile(object $admin): array
+    {
+        return ['admin_id' => $admin->admin_id, 'username' => $admin->username, 'full_name' => $admin->full_name];
+    }
+
+    public function session(Request $request)
+    {
+        $admin = $request->session()->has('station_admin') ? $this->profile($this->admin($request)) : null;
+        return response()->json(['user' => $admin])->header('Cache-Control', 'no-store');
+    }
+
+    public function login(Request $request)
+    {
+        $input = $request->validate(['username' => 'required|string|max:100', 'password' => 'required|string|max:255']);
+        $key = 'station-login:'.$request->ip();
+        abort_if(RateLimiter::tooManyAttempts($key, 5), 429, 'Too many attempts. Try again in 15 minutes.');
+        $admin = DB::table('Admin_Account')->where('username', trim($input['username']))->where('is_active', 1)->first();
+        if (!$admin || !Hash::check($input['password'], $admin->password_hash)) {
+            RateLimiter::hit($key, 900);
+            abort(422, 'Invalid administrator credentials.');
+        }
+
+        DB::transaction(function () use ($admin) {
+            DB::table('Admin_Account')->where('admin_id', $admin->admin_id)->update(['last_login_at' => now()->toISOString()]);
+            $this->data->audit('ADMIN_LOGIN', 'Admin_Account', $admin->username, 'Administrator signed in.');
+        });
+        RateLimiter::clear($key);
+        $request->session()->regenerate();
+        $request->session()->put('station_admin', $admin->admin_id);
+        return response()->json(['user' => $this->profile($admin), 'token' => csrf_token()]);
+    }
+
+    public function logout(Request $request)
+    {
+        $admin = $this->admin($request);
+        $this->data->audit('ADMIN_LOGOUT', 'Admin_Account', $admin->username, 'Administrator signed out.');
+        $request->session()->invalidate();
+        $request->session()->regenerateToken();
+        return response()->json(['token' => csrf_token()]);
+    }
+
+    public function password(Request $request)
+    {
+        $admin = $this->admin($request);
+        $input = $request->validate(['current' => 'required|string|max:255', 'password' => 'required|string|min:8|max:72']);
+        abort_unless(Hash::check($input['current'], $admin->password_hash), 422, 'Current password is incorrect.');
+        DB::transaction(function () use ($admin, $input) {
+            DB::table('Admin_Account')->where('admin_id', $admin->admin_id)->update(['password_hash' => Hash::make($input['password'])]);
+            $this->data->audit('PASSWORD_CHANGE', 'Admin_Account', $admin->username, 'Administrator changed password.');
+        });
+        return response()->json(['saved' => true]);
+    }
+
+    public function snapshot(Request $request)
+    {
+        $this->admin($request);
+        return response()->json(DB::transaction(fn () => $this->data->snapshot()))->header('Cache-Control', 'no-store');
+    }
+
+    public function changes(Request $request)
+    {
+        $this->admin($request);
+        $input = $request->validate(['revision' => 'required|string|size:64', 'changes' => 'required|array|min:1|max:5000', 'changes.*' => 'required|array']);
+        try {
+            return DB::transaction(function () use ($input) {
+                abort_if($this->data->snapshot()['revision'] !== $input['revision'], 409, 'Station data changed. Reopen the form and try again.');
+                foreach ($input['changes'] as $change) {
+                    $this->data->apply($change);
+                }
+                return $this->data->snapshot();
+            }, 3);
+        } catch (QueryException $error) {
+            abort(422, 'The operation conflicts with station records or violates a database constraint.');
+        }
+    }
+
+    public function sqlite(Request $request)
+    {
+        $this->admin($request);
+        $path = tempnam(sys_get_temp_dir(), 'wrms-');
+        abort_if($path === false, 500, 'Could not create a temporary backup.');
+        try {
+            DB::statement('VACUUM INTO ?', [$path]);
+            $handle = fopen($path, 'rb');
+            abort_if($handle === false, 500, 'Could not read the SQLite backup.');
+            return response()->streamDownload(function () use ($handle, $path) {
+                try {
+                    fpassthru($handle);
+                } finally {
+                    fclose($handle);
+                    unlink($path);
+                }
+            }, 'WRMS.sqlite', ['Content-Type' => 'application/x-sqlite3', 'Cache-Control' => 'no-store']);
+        } catch (\Throwable $error) {
+            unlink($path);
+            throw $error;
+        }
+    }
+
+    public function restore(Request $request)
+    {
+        $this->admin($request);
+        $request->validate(['backup' => 'required|file|max:20480']);
+        $file = $request->file('backup')->getRealPath();
+        $header = file_get_contents($file, false, null, 0, 16);
+
+        try {
+            if ($header === "SQLite format 3\0") {
+                $source = new PDO('sqlite:'.$file, options: [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                $source->exec('PRAGMA trusted_schema = OFF');
+                $source->exec('PRAGMA query_only = ON');
+                abort_unless($source->query('PRAGMA integrity_check')->fetchColumn() === 'ok', 422, 'Invalid SQLite backup.');
+                $names = $source->query("SELECT name FROM sqlite_master WHERE type = 'table'")->fetchAll(PDO::FETCH_COLUMN);
+                $tables = [];
+                foreach (StationData::KEYS as $table => $key) {
+                    if (in_array($table, $names, true)) {
+                        $tables[$table] = $source->query('SELECT * FROM "'.$table.'"')->fetchAll(PDO::FETCH_ASSOC);
+                    }
+                }
+            } else {
+                $tables = json_decode(file_get_contents($file), true, flags: JSON_THROW_ON_ERROR)['tables'] ?? null;
+            }
+
+            abort_unless(is_array($tables), 422, 'Invalid station backup.');
+            DB::transaction(function () use ($tables) {
+                foreach (array_reverse(array_keys(StationData::KEYS)) as $table) {
+                    DB::table($table)->delete();
+                }
+                foreach (StationData::KEYS as $table => $key) {
+                    $rows = $tables[$table] ?? ($table === 'Cash_Refunds' ? [] : null);
+                    abort_unless(is_array($rows), 422, 'Backup is missing '.$table.'.');
+                    $columns = $this->data->columns($table);
+                    foreach ($rows as $record) {
+                        abort_unless(is_array($record) && isset($record[$key]) && !array_diff(array_keys($record), $columns), 422, 'Backup contains an invalid '.$table.' record.');
+                        DB::table($table)->insert($record);
+                    }
+                }
+                $this->data->audit('BACKUP_RESTORED', 'Database', 'ALL', 'Station records restored. Laravel credentials retained.');
+            }, 3);
+        } catch (\PDOException | \JsonException $error) {
+            abort(422, 'Backup could not be read or contains invalid station records.');
+        }
+
+        return response()->json(['restored' => true]);
+    }
+}

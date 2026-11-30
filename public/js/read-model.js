@@ -1,0 +1,141 @@
+class StationReadModel {
+  async logAudit(actionType, entityName, recordId, reason, beforeSummary = '', afterSummary = '', adminId = 1) {
+    return await this.insert('Audit_Logs', {
+      admin_id: adminId,
+      action_type: actionType,
+      entity_name: entityName,
+      record_id: recordId ? String(recordId) : 'N/A',
+      reason: reason || 'Routine system operation',
+      before_summary: typeof beforeSummary === 'object' ? JSON.stringify(beforeSummary) : String(beforeSummary),
+      after_summary: typeof afterSummary === 'object' ? JSON.stringify(afterSummary) : String(afterSummary),
+      created_at: DateTimeUtil.nowISO()
+    });
+  }
+
+  // Stock & Inventory Calculations
+  async getProductStock(productId) {
+    const movements = await this.getAll('Inventory_Movements');
+    const pMovements = movements.filter(m => Number(m.product_id) === Number(productId));
+    let stock = 0;
+    for (const m of pMovements) {
+      if (['production_refill', 'initial_stock', 'manual_add', 'customer_return'].includes(m.movement_type)) {
+        stock += Number(m.quantity);
+      } else if (['sale_deduction', 'damage', 'loss', 'manual_subtract'].includes(m.movement_type)) {
+        stock -= Number(m.quantity);
+      }
+    }
+    return stock;
+  }
+
+  async getContainerStats() {
+    const cLedger = await this.getAll('Container_Ledger');
+    const pList = await this.getAll('Products');
+    const movements = await this.getAll('Inventory_Movements');
+
+    let customerHeld = 0;
+    const customers = await this.getAll('Customers');
+    for (const c of customers) {
+      customerHeld += await this.getCustomerContainerBalance(c.customer_id);
+    }
+    const unassignedRows = cLedger.filter(l => !l.customer_id);
+    for (const row of unassignedRows) {
+      customerHeld += (Number(row.qty_issued) || 0) - (Number(row.qty_returned) || 0);
+    }
+
+    let emptyAtStation = 45;
+    let damagedLost = 6;
+    for (const row of cLedger) {
+      if (row.movement_type === 'swap_1to1' || row.movement_type === 'return_received') {
+        emptyAtStation += Number(row.qty_returned || 0);
+      }
+      if (row.movement_type === 'manual_adjustment' && row.order_id) {
+        emptyAtStation -= Number(row.qty_issued || 0);
+      }
+      if (row.movement_type === 'damaged') {
+        damagedLost += Number(row.qty_returned || 1);
+        emptyAtStation = Math.max(0, emptyAtStation - 1);
+      }
+    }
+
+    for (const m of movements) {
+      if (m.movement_type === 'production_refill') {
+        emptyAtStation = Math.max(0, emptyAtStation - Number(m.quantity));
+      } else if (m.movement_type === 'empty_return' || m.movement_type === 'empty_manual_add') {
+        emptyAtStation += Number(m.quantity);
+      } else if (m.movement_type === 'empty_manual_sub') {
+        emptyAtStation = Math.max(0, emptyAtStation - Number(m.quantity));
+      } else if (m.movement_type === 'damage' || m.movement_type === 'loss' || m.movement_type === 'container_damage') {
+        damagedLost += Number(m.quantity);
+        emptyAtStation = Math.max(0, emptyAtStation - Number(m.quantity));
+      } else if (m.movement_type === 'damage_reversal') {
+        damagedLost = Math.max(0, damagedLost - Number(m.quantity));
+      }
+    }
+
+    let filledAvailable = 0;
+    for (const p of pList) {
+      if ((p.category || '').toLowerCase() === 'refill' && (p.tracks_stock == 1 || p.tracks_stock === true)) {
+        filledAvailable += await this.getProductStock(p.product_id);
+      }
+    }
+
+    return {
+      filledAvailable,
+      emptyAtStation: Math.max(0, emptyAtStation),
+      customerHeld: Math.max(0, customerHeld),
+      damagedLost: Math.max(0, damagedLost)
+    };
+  }
+
+  async getCustomerBalance(customerId) {
+    if (!customerId) return 0;
+    const ledger = await this.getAll('Customer_Account_Ledger');
+    const rows = ledger.filter(l => Number(l.customer_id) === Number(customerId));
+    let balance = 0;
+    for (const r of rows) {
+      balance += (Number(r.debit_amount) || 0) - (Number(r.credit_amount) || 0);
+    }
+    return balance;
+  }
+
+  async getCustomerContainerBalance(customerId) {
+    if (!customerId) return 0;
+    const ledger = await this.getAll('Container_Ledger');
+    const rows = ledger.filter(l => Number(l.customer_id) === Number(customerId));
+    let held = 0;
+    for (const r of rows) {
+      held += (Number(r.qty_issued) || 0) - (Number(r.qty_returned) || 0);
+    }
+    return held;
+  }
+
+  async generateOrderNumber() {
+    const orders = await this.getAll('Orders');
+    const today = new Date();
+    const ymd = today.getFullYear().toString() +
+      String(today.getMonth() + 1).padStart(2, '0') +
+      String(today.getDate()).padStart(2, '0');
+    const prefix = `ORD-${ymd}-`;
+
+    const existingNums = new Set(orders.map(o => o.order_number));
+    let maxSeq = 0;
+    for (const o of orders) {
+      if (o.order_number && o.order_number.startsWith(prefix)) {
+        const tail = o.order_number.slice(prefix.length);
+        const parsed = parseInt(tail, 10);
+        if (!isNaN(parsed) && parsed > maxSeq) {
+          maxSeq = parsed;
+        }
+      }
+    }
+
+    let nextSeq = maxSeq + 1;
+    let candidate = `${prefix}${String(nextSeq).padStart(3, '0')}`;
+    while (existingNums.has(candidate)) {
+      nextSeq++;
+      candidate = `${prefix}${String(nextSeq).padStart(3, '0')}`;
+    }
+    return candidate;
+  }
+
+}
